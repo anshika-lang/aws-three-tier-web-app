@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Three-Tier AWS Web Application - Step 3: Isolated Amazon RDS PostgreSQL 16
+  Database and AWS Secrets Manager Credentials.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: three-tier-app
+    Description: Prefix matching the deployed network and security stack exports.
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    Description: RDS DB instance class.
+
+  DBName:
+    Type: String
+    Default: appdb
+    Description: Initial PostgreSQL database name.
+
+  DBMasterUsername:
+    Type: String
+    Default: dbadmin
+    Description: Master username stored in AWS Secrets Manager.
+
+  AllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 1000
+    Description: Storage size in GiB.
+
+  BackupRetentionPeriod:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 35
+    Description: Automated backup retention window in days.
+
+  MultiAZ:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable Multi-AZ synchronous standby replica for RDS.
+
+Resources:
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${EnvironmentName}-db-subnet-group"
+      DBSubnetGroupDescription: Isolated private database subnets spanning two AZs
+      SubnetIds:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-DB-Subnet-1-ID"
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-DB-Subnet-2-ID"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-DB-Subnet-Group"
+
+  DBCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${EnvironmentName}/rds/credentials"
+      Description: Master credentials and connection metadata for Amazon RDS PostgreSQL
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DBMasterUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-RDS-Secret"
+
+  RDSPostgresInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub "${EnvironmentName}-postgres"
+      Engine: postgres
+      EngineVersion: "16"
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: !Ref AllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DBName
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DBCredentialsSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DBCredentialsSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-DB-Tier-SG-ID"
+      PubliclyAccessible: false
+      MultiAZ: !Ref MultiAZ
+      BackupRetentionPeriod: !Ref BackupRetentionPeriod
+      PreferredBackupWindow: "03:00-04:00"
+      PreferredMaintenanceWindow: "sun:04:30-sun:05:30"
+      AutoMinorVersionUpgrade: true
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-RDS-Postgres"
+
+  DBSecretAttachment:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties:
+      SecretId: !Ref DBCredentialsSecret
+      TargetId: !Ref RDSPostgresInstance
+      TargetType: AWS::RDS::DBInstance
+
+Outputs:
+  DBEndpoint:
+    Description: Private RDS PostgreSQL endpoint address
+    Value: !GetAtt RDSPostgresInstance.Endpoint.Address
+    Export:
+      Name: !Sub "${EnvironmentName}-DB-Endpoint"
+
+  DBPort:
+    Description: RDS PostgreSQL port
+    Value: !GetAtt RDSPostgresInstance.Endpoint.Port
+    Export:
+      Name: !Sub "${EnvironmentName}-DB-Port"
+
+  DBName:
+    Description: Initial database name
+    Value: !Ref DBName
+    Export:
+      Name: !Sub "${EnvironmentName}-DB-Name"
+
+  DBSecretArn:
+    Description: ARN of the AWS Secrets Manager secret storing DB credentials
+    Value: !Ref DBCredentialsSecret
+    Export:
+      Name: !Sub "${EnvironmentName}-DB-Secret-Arn"

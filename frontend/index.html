@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AWS Three-Tier Cloud Inventory &amp; Task Manager</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">AWS</div>
+        <div>
+          <h1>Three-Tier Cloud Operations</h1>
+          <p class="subtitle">Custom Multi-AZ VPC &bull; EC2 Auto Scaling &bull; Dual ALB &bull; Amazon RDS</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="refresh-telemetry-btn" class="btn btn-secondary" type="button">
+          Refresh Metadata
+        </button>
+        <button id="probe-alb-btn" class="btn btn-primary" type="button">
+          Probe Load Balancers (6x)
+        </button>
+      </div>
+    </header>
+
+    <section class="telemetry-grid" aria-label="Live Tier Metadata">
+      <article class="telemetry-card">
+        <div class="telemetry-header">
+          <span class="tier-pill tier-web">Tier 1 &bull; Web (Nginx)</span>
+          <span id="web-status-dot" class="status-dot status-pending">Checking...</span>
+        </div>
+        <dl class="meta-list">
+          <div>
+            <dt>Availability Zone</dt>
+            <dd id="web-az" class="mono">--</dd>
+          </div>
+          <div>
+            <dt>Private IP</dt>
+            <dd id="web-ip" class="mono">--</dd>
+          </div>
+          <div>
+            <dt>Instance ID</dt>
+            <dd id="web-id" class="mono">--</dd>
+          </div>
+        </dl>
+      </article>
+
+      <article class="telemetry-card">
+        <div class="telemetry-header">
+          <span class="tier-pill tier-app">Tier 2 &bull; App (Flask API)</span>
+          <span id="app-status-dot" class="status-dot status-pending">Checking...</span>
+        </div>
+        <dl class="meta-list">
+          <div>
+            <dt>Availability Zone</dt>
+            <dd id="app-az" class="mono">--</dd>
+          </div>
+          <div>
+            <dt>Private IP</dt>
+            <dd id="app-ip" class="mono">--</dd>
+          </div>
+          <div>
+            <dt>Instance ID</dt>
+            <dd id="app-id" class="mono">--</dd>
+          </div>
+        </dl>
+      </article>
+
+      <article class="telemetry-card">
+        <div class="telemetry-header">
+          <span class="tier-pill tier-db">Tier 3 &bull; Data (Amazon RDS)</span>
+          <span id="db-status-dot" class="status-dot status-pending">Checking...</span>
+        </div>
+        <dl class="meta-list">
+          <div>
+            <dt>Engine</dt>
+            <dd class="mono">PostgreSQL 16 (Private DB Subnet)</dd>
+          </div>
+          <div>
+            <dt>Credential Source</dt>
+            <dd class="mono">AWS Secrets Manager</dd>
+          </div>
+          <div>
+            <dt>Last Checked</dt>
+            <dd id="health-timestamp" class="mono">--</dd>
+          </div>
+        </dl>
+      </article>
+    </section>
+
+    <section id="probe-results-panel" class="panel probe-panel hidden" aria-live="polite">
+      <div class="panel-header">
+        <div>
+          <h2>Load Balancer Distribution Probe</h2>
+          <p class="panel-subtitle">Shows live responses routed across Multi-AZ Web Tier &amp; App Tier instances.</p>
+        </div>
+        <button id="close-probe-btn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+      </div>
+      <div id="probe-results-body" class="probe-columns"></div>
+    </section>
+
+    <section class="stats-row" aria-label="Inventory Summary">
+      <div class="stat-card">
+        <span class="stat-label">Total Records</span>
+        <strong id="stat-total" class="stat-value">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Pending</span>
+        <strong id="stat-pending" class="stat-value">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">In Progress</span>
+        <strong id="stat-progress" class="stat-value">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Completed</span>
+        <strong id="stat-completed" class="stat-value">0</strong>
+      </div>
+      <div class="stat-card">
+        <span class="stat-label">Total Units</span>
+        <strong id="stat-units" class="stat-value">0</strong>
+      </div>
+    </section>
+
+    <main class="workspace-grid">
+      <section class="panel form-panel">
+        <div class="panel-header">
+          <h2 id="form-heading">Add Inventory / Task Item</h2>
+          <button id="cancel-edit-btn" class="btn btn-ghost btn-sm hidden" type="button">Cancel Edit</button>
+        </div>
+        <form id="item-form" novalidate>
+          <input type="hidden" id="editing-id" value="" />
+          <div class="form-group">
+            <label for="title-input">Title <span class="required">*</span></label>
+            <input id="title-input" type="text" maxlength="200" placeholder="e.g., Rotate RDS Secrets" required />
+          </div>
+
+          <div class="form-group">
+            <label for="description-input">Description</label>
+            <textarea id="description-input" rows="3" placeholder="Operational notes, target subnet, or verification steps..."></textarea>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="category-input">Category</label>
+              <select id="category-input">
+                <option value="Compute">Compute</option>
+                <option value="Networking">Networking</option>
+                <option value="Database">Database</option>
+                <option value="Security">Security</option>
+                <option value="Operations">Operations</option>
+                <option value="General">General</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label for="quantity-input">Quantity</label>
+              <input id="quantity-input" type="number" min="0" value="1" />
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="status-input">Status</label>
+              <select id="status-input">
+                <option value="pending">Pending</option>
+                <option value="in_progress">In Progress</option>
+                <option value="completed">Completed</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label for="priority-input">Priority</label>
+              <select id="priority-input">
+                <option value="low">Low</option>
+                <option value="medium" selected>Medium</option>
+                <option value="high">High</option>
+              </select>
+            </div>
+          </div>
+
+          <button id="submit-btn" class="btn btn-primary btn-full" type="submit">
+            Create Item in RDS
+          </button>
+        </form>
+      </section>
+
+      <section class="panel list-panel">
+        <div class="panel-header list-header">
+          <div>
+            <h2>Task &amp; Inventory Records</h2>
+            <p id="last-api-responder" class="panel-subtitle">Waiting for API response...</p>
+          </div>
+          <div class="filters">
+            <input id="search-input" type="search" placeholder="Search title or notes..." aria-label="Search items" />
+            <select id="filter-status" aria-label="Filter by status">
+              <option value="all">All Statuses</option>
+              <option value="pending">Pending</option>
+              <option value="in_progress">In Progress</option>
+              <option value="completed">Completed</option>
+            </select>
+            <select id="filter-category" aria-label="Filter by category">
+              <option value="all">All Categories</option>
+              <option value="Compute">Compute</option>
+              <option value="Networking">Networking</option>
+              <option value="Database">Database</option>
+              <option value="Security">Security</option>
+              <option value="Operations">Operations</option>
+              <option value="General">General</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="items-container" class="items-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

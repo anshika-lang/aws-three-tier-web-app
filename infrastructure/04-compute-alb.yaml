@@ -1,0 +1,435 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Three-Tier AWS Web Application - Step 4: Dual Application Load Balancers,
+  EC2 Launch Templates (Amazon Linux 2023), and Auto Scaling Groups for Web & App Tiers.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: three-tier-app
+    Description: Prefix matching the deployed network, security, and database stack exports.
+
+  ArtifactsBucketName:
+    Type: String
+    Description: S3 bucket name containing frontend/, backend/, and database/ assets.
+
+  AppVersion:
+    Type: String
+    Default: v1
+    Description: Deployment version tag passed to Launch Templates to trigger rollouts on updates.
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: EC2 instance type for Web Tier and App Tier Auto Scaling Groups.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI ID resolved dynamically via SSM Parameter Store.
+
+Resources:
+  # ===========================================================================
+  # TIER 2: Application / Logic Tier (Internal ALB + Flask/Gunicorn ASG)
+  # ===========================================================================
+  InternalALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${EnvironmentName}-internal-alb"
+      Scheme: internal
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-App-Subnet-1-ID"
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-App-Subnet-2-ID"
+      SecurityGroups:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Internal-ALB-SG-ID"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-Internal-ALB"
+
+  InternalTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${EnvironmentName}-app-tg"
+      Port: 5000
+      Protocol: HTTP
+      TargetType: instance
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VPC-ID"
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  InternalALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref InternalALB
+      Port: 8080
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref InternalTargetGroup
+
+  AppTierLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${EnvironmentName}-App-Tier-LT"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name:
+            Fn::ImportValue: !Sub "${EnvironmentName}-EC2-InstanceProfile-Name"
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub "${EnvironmentName}-App-Tier-SG-ID"
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${EnvironmentName}-App-Tier"
+              - Key: Tier
+                Value: Application
+              - Key: AppVersion
+                Value: !Ref AppVersion
+        UserData:
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #!/bin/bash
+                set -euo pipefail
+                exec > >(tee /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+
+                echo "Bootstrapping App Tier (${AppVersion})..."
+                dnf install -y python3 python3-pip awscli
+
+                mkdir -p /opt/app/backend /opt/app/database
+                aws s3 sync "s3://${ArtifactsBucketName}/backend/" /opt/app/backend/
+                aws s3 sync "s3://${ArtifactsBucketName}/database/" /opt/app/database/
+
+                python3 -m venv /opt/app/venv
+                /opt/app/venv/bin/pip install --upgrade pip
+                /opt/app/venv/bin/pip install -r /opt/app/backend/requirements.txt
+
+                cat <<'EOF' > /etc/three-tier-api.env
+                DB_SECRET_ARN=${DBSecretArn}
+                DB_HOST=${DBEndpoint}
+                DB_PORT=${DBPort}
+                DB_NAME=${DBName}
+                AWS_REGION=${AWS::Region}
+                PORT=5000
+                SCHEMA_PATH=/opt/app/database/schema.sql
+                EOF
+                chmod 600 /etc/three-tier-api.env
+
+                set -a
+                source /etc/three-tier-api.env
+                set +a
+
+                /opt/app/venv/bin/python /opt/app/backend/init_db.py
+
+                cat <<'EOF' > /etc/systemd/system/three-tier-api.service
+                [Unit]
+                Description=Three-Tier AWS Flask REST API
+                After=network-online.target
+                Wants=network-online.target
+
+                [Service]
+                Type=simple
+                User=root
+                WorkingDirectory=/opt/app/backend
+                EnvironmentFile=/etc/three-tier-api.env
+                ExecStart=/opt/app/venv/bin/gunicorn --workers 3 --bind 0.0.0.0:5000 --access-logfile - --error-logfile - app:app
+                Restart=always
+                RestartSec=5
+
+                [Install]
+                WantedBy=multi-user.target
+                EOF
+
+                systemctl daemon-reload
+                systemctl enable --now three-tier-api
+                echo "App Tier bootstrap complete."
+              - DBSecretArn:
+                  Fn::ImportValue: !Sub "${EnvironmentName}-DB-Secret-Arn"
+                DBEndpoint:
+                  Fn::ImportValue: !Sub "${EnvironmentName}-DB-Endpoint"
+                DBPort:
+                  Fn::ImportValue: !Sub "${EnvironmentName}-DB-Port"
+                DBName:
+                  Fn::ImportValue: !Sub "${EnvironmentName}-DB-Name"
+
+  AppTierAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: InternalALBListener
+    Properties:
+      AutoScalingGroupName: !Sub "${EnvironmentName}-App-Tier-ASG"
+      LaunchTemplate:
+        LaunchTemplateId: !Ref AppTierLaunchTemplate
+        Version: !GetAtt AppTierLaunchTemplate.LatestVersionNumber
+      MinSize: "2"
+      DesiredCapacity: "2"
+      MaxSize: "4"
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-App-Subnet-1-ID"
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-App-Subnet-2-ID"
+      TargetGroupARNs:
+        - !Ref InternalTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-App-Tier-ASG"
+          PropagateAtLaunch: false
+
+  AppTierCPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AppTierAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 70.0
+
+  # ===========================================================================
+  # TIER 1: Presentation / Web Tier (External ALB + Nginx Reverse Proxy ASG)
+  # ===========================================================================
+  ExternalALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${EnvironmentName}-external-alb"
+      Scheme: internet-facing
+      Type: application
+      IpAddressType: ipv4
+      Subnets:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Public-Subnet-1-ID"
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Public-Subnet-2-ID"
+      SecurityGroups:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-External-ALB-SG-ID"
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-External-ALB"
+
+  ExternalTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${EnvironmentName}-web-tg"
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VPC-ID"
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  ExternalALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ExternalALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ExternalTargetGroup
+
+  WebTierLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${EnvironmentName}-Web-Tier-LT"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name:
+            Fn::ImportValue: !Sub "${EnvironmentName}-EC2-InstanceProfile-Name"
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub "${EnvironmentName}-Web-Tier-SG-ID"
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${EnvironmentName}-Web-Tier"
+              - Key: Tier
+                Value: Web
+              - Key: AppVersion
+                Value: !Ref AppVersion
+        UserData:
+          Fn::Base64:
+            Fn::Sub: |
+              #!/bin/bash
+              set -euo pipefail
+              exec > >(tee /var/log/user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+
+              echo "Bootstrapping Web Tier (${AppVersion})..."
+              dnf install -y nginx awscli
+
+              rm -rf /usr/share/nginx/html/*
+              aws s3 sync "s3://${ArtifactsBucketName}/frontend/" /usr/share/nginx/html/
+
+              TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+              INSTANCE_ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+              PRIVATE_IP=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/local-ipv4)
+              AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+
+              cat <<EOF > /usr/share/nginx/html/web-instance.json
+              {
+                "instanceId": "$INSTANCE_ID",
+                "privateIp": "$PRIVATE_IP",
+                "availabilityZone": "$AZ",
+                "tier": "web-tier"
+              }
+              EOF
+
+              VPC_DNS=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf)
+              if [ -z "$VPC_DNS" ]; then
+                VPC_DNS="10.0.0.2"
+              fi
+
+              cat <<EOF > /etc/nginx/nginx.conf
+              user nginx;
+              worker_processes auto;
+              error_log /var/log/nginx/error.log notice;
+              pid /run/nginx.pid;
+
+              events {
+                  worker_connections 1024;
+              }
+
+              http {
+                  log_format main '\$remote_addr - \$remote_user [\$time_local] "\$request" '
+                                  '\$status \$body_bytes_sent "\$http_referer" '
+                                  '"\$http_user_agent" "\$http_x_forwarded_for"';
+
+                  access_log /var/log/nginx/access.log main;
+                  sendfile on;
+                  tcp_nopush on;
+                  keepalive_timeout 65;
+                  include /etc/nginx/mime.types;
+                  default_type application/octet-stream;
+
+                  server {
+                      listen 80 default_server;
+                      server_name _;
+                      root /usr/share/nginx/html;
+                      index index.html;
+
+                      # Re-resolve Internal ALB DNS dynamically inside the VPC
+                      resolver $VPC_DNS valid=10s ipv6=off;
+                      set \$backend_upstream "http://${InternalALB.DNSName}:8080";
+
+                      location = /healthz {
+                          access_log off;
+                          default_type text/plain;
+                          return 200 "ok\n";
+                      }
+
+                      location = /web-instance.json {
+                          add_header Cache-Control "no-store, no-cache, must-revalidate";
+                          add_header X-Web-Instance-Id "$INSTANCE_ID";
+                          add_header X-Web-Private-IP "$PRIVATE_IP";
+                          add_header X-Web-AZ "$AZ";
+                      }
+
+                      location /api/ {
+                          proxy_pass \$backend_upstream;
+                          proxy_http_version 1.1;
+                          proxy_set_header Host \$host;
+                          proxy_set_header X-Real-IP \$remote_addr;
+                          proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+                          proxy_set_header X-Forwarded-Proto \$scheme;
+                          proxy_connect_timeout 5s;
+                          proxy_read_timeout 30s;
+                      }
+
+                      location / {
+                          try_files \$uri \$uri/ /index.html;
+                      }
+                  }
+              }
+              EOF
+
+              nginx -t
+              systemctl enable --now nginx
+              echo "Web Tier bootstrap complete."
+
+  WebTierAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: ExternalALBListener
+    Properties:
+      AutoScalingGroupName: !Sub "${EnvironmentName}-Web-Tier-ASG"
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebTierLaunchTemplate
+        Version: !GetAtt WebTierLaunchTemplate.LatestVersionNumber
+      MinSize: "2"
+      DesiredCapacity: "2"
+      MaxSize: "4"
+      VPCZoneIdentifier:
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-App-Subnet-1-ID"
+        - Fn::ImportValue: !Sub "${EnvironmentName}-Private-App-Subnet-2-ID"
+      TargetGroupARNs:
+        - !Ref ExternalTargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 240
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-Web-Tier-ASG"
+          PropagateAtLaunch: false
+
+  WebTierCPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebTierAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 70.0
+
+Outputs:
+  ExternalALBUrl:
+    Description: Public URL of the Internet-facing Application Load Balancer
+    Value: !Sub "http://${ExternalALB.DNSName}"
+
+  ExternalALBDNS:
+    Description: DNS name of the External ALB
+    Value: !GetAtt ExternalALB.DNSName
+
+  InternalALBDNS:
+    Description: DNS name of the Internal ALB
+    Value: !GetAtt InternalALB.DNSName
+
+  WebTierASGName:
+    Description: Web Tier Auto Scaling Group Name
+    Value: !Ref WebTierAutoScalingGroup
+
+  AppTierASGName:
+    Description: App Tier Auto Scaling Group Name
+    Value: !Ref AppTierAutoScalingGroup

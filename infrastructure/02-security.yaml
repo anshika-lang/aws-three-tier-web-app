@@ -1,0 +1,301 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Three-Tier AWS Web Application - Step 2: Least-Privilege Security Group Chaining
+  and EC2 IAM Instance Profile (SSM Session Manager + Secrets Manager + Artifacts S3 Read).
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: three-tier-app
+    Description: Prefix matching the deployed network stack exports.
+
+  ArtifactsBucketName:
+    Type: String
+    Default: ""
+    Description: Optional S3 bucket name hosting frontend, backend, and database deployment files.
+
+Conditions:
+  HasArtifactsBucket: !Not [!Equals [!Ref ArtifactsBucketName, ""]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. External-ALB-SG: Allows HTTP (80) and HTTPS (443) from the Internet
+  # ---------------------------------------------------------------------------
+  ExternalALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${EnvironmentName}-External-ALB-SG"
+      GroupDescription: Allow inbound HTTP/HTTPS from internet to External ALB
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VPC-ID"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Public HTTP access
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Public HTTPS access
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-External-ALB-SG"
+
+  # ---------------------------------------------------------------------------
+  # 2. Web-Tier-SG: Allows HTTP (80) ONLY from External-ALB-SG
+  # ---------------------------------------------------------------------------
+  WebTierSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${EnvironmentName}-Web-Tier-SG"
+      GroupDescription: Allow inbound HTTP from External ALB only
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VPC-ID"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ExternalALBSecurityGroup
+          Description: HTTP from External ALB
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS outbound via NAT Gateway (dnf, S3, SSM)
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 169.254.169.254/32
+          Description: EC2 Instance Metadata Service (IMDSv2)
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS UDP resolution
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS TCP resolution
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-Web-Tier-SG"
+
+  # ---------------------------------------------------------------------------
+  # 3. Internal-ALB-SG: Allows HTTP (8080) ONLY from Web-Tier-SG
+  # ---------------------------------------------------------------------------
+  InternalALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${EnvironmentName}-Internal-ALB-SG"
+      GroupDescription: Allow inbound HTTP 8080 from Web Tier only
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VPC-ID"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref WebTierSecurityGroup
+          Description: Proxied API traffic from Web Tier Nginx
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-Internal-ALB-SG"
+
+  # ---------------------------------------------------------------------------
+  # 4. App-Tier-SG: Allows TCP (5000) ONLY from Internal-ALB-SG
+  # ---------------------------------------------------------------------------
+  AppTierSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${EnvironmentName}-App-Tier-SG"
+      GroupDescription: Allow inbound port 5000 from Internal ALB only
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VPC-ID"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5000
+          ToPort: 5000
+          SourceSecurityGroupId: !Ref InternalALBSecurityGroup
+          Description: Backend API traffic from Internal ALB
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS outbound via NAT Gateway (dnf, pip, S3, Secrets Manager, SSM)
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 169.254.169.254/32
+          Description: EC2 Instance Metadata Service (IMDSv2)
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS UDP resolution
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: DNS TCP resolution
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-App-Tier-SG"
+
+  # ---------------------------------------------------------------------------
+  # 5. DB-Tier-SG: Allows PostgreSQL (5432) ONLY from App-Tier-SG
+  # ---------------------------------------------------------------------------
+  DBTierSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${EnvironmentName}-DB-Tier-SG"
+      GroupDescription: Allow PostgreSQL 5432 from App Tier only
+      VpcId:
+        Fn::ImportValue: !Sub "${EnvironmentName}-VPC-ID"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref AppTierSecurityGroup
+          Description: PostgreSQL from App Tier EC2 instances
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 127.0.0.1/32
+          Description: Restrict outbound internet egress from RDS
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-DB-Tier-SG"
+
+  # ---------------------------------------------------------------------------
+  # Explicit Security Group Egress Rules (avoids circular SG references)
+  # ---------------------------------------------------------------------------
+  ExternalALBToWebEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref ExternalALBSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      DestinationSecurityGroupId: !Ref WebTierSecurityGroup
+      Description: Forward HTTP traffic to Web Tier
+
+  WebToInternalALBEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref WebTierSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      DestinationSecurityGroupId: !Ref InternalALBSecurityGroup
+      Description: Forward API requests to Internal ALB
+
+  InternalALBToAppEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref InternalALBSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5000
+      ToPort: 5000
+      DestinationSecurityGroupId: !Ref AppTierSecurityGroup
+      Description: Forward API traffic to App Tier
+
+  AppToDBEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AppTierSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !Ref DBTierSecurityGroup
+      Description: Connect to RDS PostgreSQL
+
+  # ---------------------------------------------------------------------------
+  # 6. IAM Role & Instance Profile for Web & App Tier EC2 Instances
+  # ---------------------------------------------------------------------------
+  EC2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${EnvironmentName}-EC2-Role-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/SecretsManagerReadWrite
+      Policies:
+        - !If
+          - HasArtifactsBucket
+          - PolicyName: !Sub "${EnvironmentName}-ArtifactsS3Read"
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3:GetObject
+                    - s3:ListBucket
+                  Resource:
+                    - !Sub "arn:aws:s3:::${ArtifactsBucketName}"
+                    - !Sub "arn:aws:s3:::${ArtifactsBucketName}/*"
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: Name
+          Value: !Sub "${EnvironmentName}-EC2-Role"
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${EnvironmentName}-EC2-InstanceProfile-${AWS::Region}"
+      Roles:
+        - !Ref EC2InstanceRole
+
+Outputs:
+  ExternalALBSecurityGroupId:
+    Description: External ALB Security Group ID
+    Value: !Ref ExternalALBSecurityGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-External-ALB-SG-ID"
+
+  WebTierSecurityGroupId:
+    Description: Web Tier Security Group ID
+    Value: !Ref WebTierSecurityGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-Web-Tier-SG-ID"
+
+  InternalALBSecurityGroupId:
+    Description: Internal ALB Security Group ID
+    Value: !Ref InternalALBSecurityGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-Internal-ALB-SG-ID"
+
+  AppTierSecurityGroupId:
+    Description: App Tier Security Group ID
+    Value: !Ref AppTierSecurityGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-App-Tier-SG-ID"
+
+  DBTierSecurityGroupId:
+    Description: DB Tier Security Group ID
+    Value: !Ref DBTierSecurityGroup
+    Export:
+      Name: !Sub "${EnvironmentName}-DB-Tier-SG-ID"
+
+  EC2InstanceProfileName:
+    Description: EC2 Instance Profile Name
+    Value: !Ref EC2InstanceProfile
+    Export:
+      Name: !Sub "${EnvironmentName}-EC2-InstanceProfile-Name"
+
+  EC2InstanceProfileArn:
+    Description: EC2 Instance Profile ARN
+    Value: !GetAtt EC2InstanceProfile.Arn
+    Export:
+      Name: !Sub "${EnvironmentName}-EC2-InstanceProfile-Arn"
